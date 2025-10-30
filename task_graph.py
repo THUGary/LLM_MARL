@@ -10,19 +10,19 @@ Features:
 - Initialization from a graph dict with multiple start nodes supported
 - Dynamic insertion and removal of nodes and edges
 - Accomplish as a node property (not a separate node):
-    - stay: node stays after finishing (agents remain tasked)
     - immediate: once finished, release its agents and remove the node
     - condition: after finished, wait for condition(expr) then release and remove
+- Only 'immediate' and 'condition' accomplish modes are supported; others are treated as 'immediate'
 - Pluggable callbacks: condition evaluator and action callback
 
 Node format (dict):
-  {
-    'type': 'gather'|'pursuit'|'spread'|'clear'|'accomplish',
-    'params': { ... },
-    'agent_ids': [1,2,3],  # optional
-    'children': [ {'id':'node2'}, ... ],
-    'accomplish': {'mode': 'stay'|'immediate'|'condition', 'condition': {...}}  # optional
-  }
+    {
+        'type': 'gather'|'pursuit'|'spread'|'clear',
+        'params': { ... },
+        'agent_ids': [1,2,3],  # optional
+        'children': [ {'id':'node2'}, ... ],
+        'accomplish': {'mode': 'immediate'|'condition', 'condition': {...}}  # optional
+    }
 
 This module intentionally does not directly modify environment agents.
 Instead, it calls `action_callback(node_id, node_def)` for active nodes
@@ -58,18 +58,29 @@ class TaskGraph:
         self.children: DefaultDict[str, Set[str]] = defaultdict(set)
         # track nodes we've already reported as "finished" to avoid repeated prints
         self._finished_reported = set()
+        # Allowed accomplish modes (restrict to immediate|condition)
+        self._allowed_accomplish_modes: Set[str] = {"immediate", "condition"}
+
+    def _sanitize_node_accomplish(self, node: Dict[str, Any]) -> None:
+        """Ensure accomplish exists and mode is one of allowed values; default to 'immediate'."""
+        ac = node.get('accomplish') or {}
+        mode = (ac.get('mode') or 'immediate').lower()
+        if mode not in self._allowed_accomplish_modes:
+            mode = 'immediate'
+        node['accomplish'] = {'mode': mode, **{k: v for k, v in ac.items() if k != 'mode'}}
 
     def initialize(self, graph: Dict[str, Dict[str, Any]], start_nodes: Optional[list] = None):
         """
-        Load graph (mapping node_id -> node_def). Auto-create accomplish nodes
-        when a node contains an 'accomplish' field and hook up an edge.
-        If start_nodes is None, nodes with no incoming edges are activated.
+        Load graph (mapping node_id -> node_def), sanitize accomplish modes,
+        build adjacency, and activate nodes with no parents (if start_nodes is None).
         """
         self.nodes = copy.deepcopy(graph or {})
         self.parents.clear()
         self.children.clear()
         # build dependency adjacency
         for pid, pnode in self.nodes.items():
+            # sanitize accomplish mode
+            self._sanitize_node_accomplish(pnode)
             for ch in pnode.get('children', []) or []:
                 cid = ch['id'] if isinstance(ch, dict) else ch
                 if cid in self.nodes:
@@ -100,7 +111,9 @@ class TaskGraph:
         """Insert a node and optionally add an edge from parent to this node."""
         if node_id in self.nodes:
             raise ValueError(f"node {node_id} already exists")
-        self.nodes[node_id] = copy.deepcopy(node_def)
+        node_copy = copy.deepcopy(node_def)
+        self._sanitize_node_accomplish(node_copy)
+        self.nodes[node_id] = node_copy
         if parent:
             self.add_edge(parent, node_id)
 
@@ -159,7 +172,7 @@ class TaskGraph:
         self.children[parent].discard(child)
 
     def signal(self, node_id: str, name: str = 'instruction'):
-        """No-op for this simplified tree semantics (kept for API compatibility)."""
+        """No-op; kept only for API compatibility (instruction mode not supported)."""
         return
 
     def step(self):
@@ -191,10 +204,12 @@ class TaskGraph:
                 self._finished_reported.add(nid)
             elif not finished and nid in self._finished_reported:
                 self._finished_reported.discard(nid)
-            # decide accomplish behavior
+            # decide accomplish behavior (immediate|condition; others treated as immediate)
             if finished:
                 ac = (node.get('accomplish') or {})
-                mode = (ac.get('mode') or 'stay')
+                mode = (ac.get('mode') or 'immediate')
+                if mode not in self._allowed_accomplish_modes:
+                    mode = 'immediate'
                 if mode == 'immediate':
                     # release agents (no console prints)
                     if self.action_callback:
@@ -209,9 +224,6 @@ class TaskGraph:
                         if self.action_callback:
                             self.action_callback(nid, {'type': 'accomplish', 'params': {}, 'agent_ids': node.get('agent_ids')})
                         to_remove.append(nid)
-                else:
-                    # stay: do nothing
-                    pass
 
         # remove accomplished nodes and activate newly parentless children
         for nid in to_remove:
@@ -278,7 +290,7 @@ class TaskGraph:
         print("[TaskGraph] nodes:")
         for nid, node in self.nodes.items():
             ntype = node.get('type')
-            ac = (node.get('accomplish') or {}).get('mode', 'stay')
+            ac = (node.get('accomplish') or {}).get('mode', 'immediate')
             # compute executing marker: active and not finished
             executing = False
             if nid in self.active and self.condition_evaluator is not None:
@@ -307,7 +319,7 @@ class TaskGraph:
         for nid in sorted(self.nodes.keys()):
             node = self.nodes[nid]
             ntype = node.get('type')
-            ac = (node.get('accomplish') or {}).get('mode', 'stay')
+            ac = (node.get('accomplish') or {}).get('mode', 'immediate')
             # executing mark (same semantics as pretty_print)
             executing = False
             if nid in self.active and self.condition_evaluator is not None:

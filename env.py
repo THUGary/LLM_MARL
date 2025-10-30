@@ -317,7 +317,7 @@ class Environment:
         print("===========================\n")
 
     def signal(self, node_id: str, name: str = 'instruction'):
-        """Send a signal to the task graph (for instruction-based accomplish)."""
+        """No-op compatibility shim; instruction-based accomplish not supported."""
         if self.tg:
             self.tg.signal(node_id, name)
 

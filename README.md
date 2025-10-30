@@ -1,157 +1,80 @@
-## LLM_MAS — 任务图（Task Graph）初始化指南
+## 任务图完成模式（accomplish modes）
 
-本文档用中文说明如何在 `main.py` 中构造并加载任务图（Task Graph），以及常用节点类型、参数格式、触发条件和调试方法。
+当前仅支持两种完成模式：
 
-### 前提
-- 已安装本仓库所需依赖（如果需要渲染，必须安装 `pygame`）。
-- 推荐使用项目作者创建的 conda 环境（示例）：
+- immediate：节点判定为完成后，立即释放其代理并从图中移除。
+- condition：节点先判定完成，然后等待给定条件满足（例如 `{'type':'node_accomplished','node':'X'}`）后才释放与移除。
+
+说明：不再支持 `stay`、`after-steps`、`instruction` 等其他模式；如配置了未支持的值，会被视为 `immediate`。
+
+## LLM_MAS — 使用与任务图说明
+
+本文档说明如何运行 demo、任务图的数据结构与语义、动态任务插入规则，以及各任务类型的关键行为与调试输出。
+
+### 快速开始
+- 依赖：需要 `pygame` 用于渲染；控制台可能提示缺少 `transformers/torch`（deepseek 模型），这对 demo 非必需，可忽略。
+
+运行 demo（示例）：
 
 ```bash
-# 在你的环境中运行 demo
 /home/user0/anaconda3/envs/Gym/bin/python /home/user0/LLM_MAS/main.py
 ```
 
-如果运行时报错找不到 `pygame`，请在对应环境中安装：
+必要时安装 pygame：
 
 ```bash
-conda activate Gym
 pip install pygame
 ```
 
-### TaskGraph 简要说明（数据结构）
-TaskGraph 使用一个字典表示图结构：`{ node_id: node_def, ... }`。
-每个节点 `node_def` 是一个 dict，常见字段如下：
+### 任务图（Task Graph）数据结构
+任务图是一个字典：`{ node_id: node_def, ... }`。节点定义（简化版）：
 
-- `type`：节点类型，字符串，常见值：`gather`、`pursuit`、`spread`、`clear`。
-- `params`：节点参数（取决于 `type`）。
-- `agent_ids`（可选）：显式要分配的 agent id 列表；若缺省，系统会在空闲的 agent 中挑选。
-- `children`（可选）：子节点列表，每项为 `{'id': '<child_node_id>', 'condition': <cond>}`。
-- `accomplish`（可选，已更新）：完成模式配置，形如 `{'mode': 'stay' | 'immediate' | 'condition', 'condition': {...}}`。
-  - `stay`：节点完成后保持占用（不自动释放），需要外部逻辑来处理；
-  - `immediate`：当节点被判断“已完成”时，立即释放和移除该节点；
-  - `condition`：节点完成后等待 `condition` 条件满足才释放和移除（`condition` 的表达式由环境求值）。
+- `type`: `gather` | `spread` | `pursuit` | `clear`
+- `params`: 任务参数（随类型变化）
+- `agent_ids`（可选）: 指定参与的追捕者列表；缺省则由任务策略挑选空闲者
+- `children`（可选）: 子节点列表，元素为 `{'id': '<child>'}`（无逐边条件）
+- `accomplish`: 完成模式，仅支持 `immediate` 或 `condition`
 
-#### 条件（condition）类型（含图边条件与 accomplish.condition）
-- `{'type':'always'}` 或省略：总是触发。
-- `{'type':'immediate'}`：立即触发（等同于 always）。
-- `{'type':'after_steps','steps': N}`：在父节点激活且经过 >= N 步后触发。
-- `{'type':'instruction'}`：需要外部发送 `signal(node_id)` 才触发（可在 TaskGraph 中或由外部事件触发）。
-- `{'type':'condition','expr': ...}`：委托 `Environment._tg_condition_eval(node_id, expr)` 来判断，常用于基于环境状态的条件（例如捕获数量）。
+图语义：节点在“没有任何父节点”（即所有父节点已被移除）时变为可执行。去除逐边触发条件，依赖纯粹由拓扑结构决定。
 
-TaskGraph 支持通过环境求值器的条件表达式（examples）：
+### 完成模式（再次强调）
+- immediate：节点完成后立刻释放参与 agent 并移除节点。
+- condition：节点完成后等待条件成立再释放与移除。当前条件表达式由环境求值器支持以下几种：
+  - `{'type':'node_finished','node':'X'}`
+  - `{'type':'nodes_finished','nodes':['A','B']}`
+  - `{'type':'node_accomplished','node':'X'}`
+  - `{'type':'nodes_accomplished','nodes':['A','B']}`
+（不支持 instruction/after_steps 等其他类型）
 
-- `{'type':'node_finished','node': '<node_id>'}`：判断某个节点分配的 agent 是否“已完成”；
-- `{'type':'nodes_finished','nodes': ['<id1>', '<id2>', ...]}`：多个节点均“已完成”；
-- `{'type':'node_accomplished','node': '<node_id>'}`：判断某个节点是否已完成并从图中移除；
-- `{'type':'nodes_accomplished','nodes': ['<id1>', '<id2>', ...]}`：多个节点均“已完成并移除”。
+### “完成”判定的松弛距离
+默认欧氏距离容差（单位：格）：`config.FINISH_TOLERANCE_DEFAULT=8`，可按任务类型覆盖（如 `FINISH_TOLERANCE_SPREAD`）。当所有该节点参与的 agent 与各自目标的距离 ≤ 容差，即视为节点已完成。
 
-### 常见节点类型与 `params` 示例
-
-- gather
-  - 作用：把若干追捕者（pursuers）聚集到 `position`。
-  - params 示例：`{'position': (x, y), 'min_agents': 10}`。
-
-- pursuit
-  - 作用：在圆周上按半径 `radius` 布局若干追捕者（形成包围/追击阵型）。
-  - params 示例：`{'position': (x, y), 'radius': 20, 'min_agents': 8}`。
-
-- spread
-  - 作用：把在 `radius` 内的追捕者均匀布置到 `post_radius` 的圆周上。
-  - params 示例：`{'position': (x, y), 'radius': 10, 'post_radius': 25}`。
-
-- clear
-  - 作用：从矩形一侧向对侧清扫并在对侧均匀分配目标点。
-  - params 示例：`{'rect': (x1, y1, x2, y2), 'direction': 'left-to-right', 'start_band': 1, 'min_agents': 4}`。
-
-- accomplish
-  - 说明：不再作为单独的节点类型使用，而是作为节点的完成模式（见上文 `accomplish` 字段）。
-
-### “松弛完成”判定（Loose Finish Tolerance）
-
-为了避免“必须精确到达目标格子”的过于严格判定，环境为所有任务类型引入了“松弛完成”阈值：当一个 agent 与其目标点的距离不超过一定容差时，即认为该 agent 已完成。默认采用欧氏距离（Euclidean）。
-
-- 全局默认：`config.FINISH_TOLERANCE_DEFAULT = 8`
-- 按任务覆盖（可选）：
-  - `config.FINISH_TOLERANCE_GATHER`
-  - `config.FINISH_TOLERANCE_PURSUIT`
-  - `config.FINISH_TOLERANCE_SPREAD`
-  - `config.FINISH_TOLERANCE_CLEAR`
-
-节点完成判定使用上述容差：若该节点被分配的所有 agent 都满足“未被占用 / 无目标 / 距目标 ≤ 容差”，则认为 `node_finished`。
-
-注意：如果你更倾向于使用“曼哈顿距离（L1）”，可以在 `env._tg_condition_eval` 中将 `math.hypot` 替换为 `abs(dx)+abs(dy)`。
-
-### 在 `main.py` 中初始化任务图的示例
-
-下面是 `main.py` 中演示的一个简单图（已更新的语义，摘自 `main.py`）：
+### 动态任务插入（env.submit_task）
+接口：
 
 ```python
-graph = {
-  'nodeA': {
-    'type': 'gather',
-    'params': {'position': (40, 40), 'min_agents': 10},
-    'accomplish': {'mode': 'immediate'},
-    'children': [{'id': 'node_join'}]
-  },
-  'nodeB': {
-    'type': 'gather',
-    'params': {'position': (80, 40), 'min_agents': 10},
-    'accomplish': {'mode': 'immediate'},
-    'children': [{'id': 'node_join'}]
-  },
-  'node_join': {
-    'type': 'pursuit',
-    'params': {'position': (60, 60), 'radius': 8, 'min_agents': 16},
-    'accomplish': {'mode': 'immediate'}
-  }
-}
-
-env.load_task_graph(graph)
+env.submit_task(node_id, node_def, parents=None, children=None, priority=0, replace=False)
 ```
 
-说明：
-- `env.load_task_graph(graph)` 会把 `graph` 传入 `TaskGraph.initialize(...)`。
-- 如果不传 `start_nodes`，TaskGraph 会自动把没有入边（incoming edge）的节点作为起始节点并激活它们；也可以通过 `env.load_task_graph(graph, start_nodes=['node_gather'])` 指定起点。
+- parents/children：添加边 parent→node 和 node→child（存在即生效）
+- priority：多个待处理任务按优先级降序处理
+- replace=True：按“最新需求优先”重构图（移除冲突节点、重建边、插入新节点）
+- 关键规则：如果新节点作为某“正在执行”节点的父节点接入，会立即停止该子节点（释放其 agent，移出 active），随后按依赖执行新父节点
 
-### 任务分配时机与调试
+### 日志与可视化
+- 每次结构变化时打印“整图视图”：每个节点一行，包含 parents/children，并用 `*` 标记“正在执行”的节点（active 且未 finished）。
+- 每秒打印一次当前执行中的节点列表：[TaskGraph] executing: id(type), ...
+- 可导出 Graphviz DOT：`TaskGraph.to_dot()`（需自行写文件）
 
-- 分配只在节点“进入”（entry）时发生一次：也就是 TaskGraph 激活某个节点的第一步（内部以 `counters[node_id] == 0` 判定）。这能避免节点在后续步骤重复分配更多 agent。
-- 当分配时，代码会在被分配的 agent 对象上设置 `agent.assigned_node = '<node_id>'`（如果 action 调用时传入了 node_id），便于追踪是谁把 agent 分配到哪个节点。
-- 若你看到“分配过多 agent”问题，请检查：
-  - TaskGraph 是否有多个并行激活的节点（多个节点可能同时分配）；
-  - 节点定义中的 `agent_ids` 是否被省略（省略时系统会在所有 free agent 中选择）；
-  - 节点的 `min_agents` 与实际空闲 agent 数量是否匹配。
+### 任务类型要点
+- gather：挑选与目标直线连通（无障碍）的空闲追捕者按 BFS 距离最近分配到 `position`
+- spread：在 `post_radius` 的圆周上均匀布点；要求中心与目标点直线可达；被选 agent 与中心需 LoS
+- pursuit：环点必须与圆心 LoS；被选 agent 必须与圆心 LoS 且与其分配的环点 LoS；不进入圆内部
+- clear：若 agent→目标的直线遇障，则将目标截断为障碍前一格；按边界均匀分配
 
-### 使用 `instruction` 类型的完成信号
+### 场景与结构组织
+- 场景定义集中在 `task_scenarios.py`，`main.py` 通过 `get_demo_graph()` 加载。
+- 配置项见 `config.py`（网格尺寸、步频、容差、障碍、调试开关等）。
 
-当某个子边使用 `{'type':'instruction'}` 条件时，需要外部发送信号：
-
-```python
-env.signal('node_id', name='instruction')
-```
-
-`TaskGraph.signal(node_id, name)` 会把信号写入内部表，子节点在 `_eval_condition` 时会检查该信号。
-
-### 运行与确认
-
-启动 `main.py`（窗口渲染）并观察日志：
-
-```bash
-/home/user0/anaconda3/envs/Gym/bin/python /home/user0/LLM_MAS/main.py
-```
-
-运行时，`main.py` 每秒会在控制台打印当前活动节点类型（仅类型，如 `gather`、`pursuit` 或 `accomplish`），方便追踪图的执行。另外可以通过查看 agent 对象的 `assigned_node` 字段来确认具体分配。
-
-### 常见问题与快速修复
-- 如果渲染报错：确认 `pygame` 已在当前 Python 环境安装。
-- 如果任务没有分配任何 agent：确认节点的 `min_agents` 小于等于可用（free）agent 数，或为节点显式提供 `agent_ids`。
-- 如果希望改为“优先圆外，但若不足则从圆内补足”的 `pursuit` 策略，请修改 `env.pursuit` 的实现（当前仓库实现可能是严格“只选圆外”或“优先圆外再补内”之一，按需调整）。
-
-----
-
-如果你希望，我可以：
-- 把 README 翻译成英文并补充更多示例；
-- 在 `main.py` 中加入更多示例图（多节点、子节点条件示例）；
-- 在运行时打印更详细的分配日志（每次分配时打印 node_id、选中 agent id 列表）。
-
-请选择接下来要执行的操作，或告诉我你要的特定示例。
+### 已知提示
+- 控制台如提示缺少 `transformers/torch`，这是模型相关可选依赖，与本 demo 无关；仅渲染与任务图功能时可忽略。

@@ -21,8 +21,7 @@ def main():
     # Load the demo task graph from centralized scenarios for better management
     graph = get_demo_graph()
 
-    # schedule: activate the graph, then after a few seconds send an instruction
-    # to activate `reinforce_wait` manually as an example of an instruction-triggered node.
+    # schedule: activate the graph, then demonstrate timed dynamic insertions
     env.load_task_graph(graph)
     interval = 1.0 / config.STEP_HZ if config.STEP_HZ > 0 else 0.1
     start_time = time.time()
